@@ -17,8 +17,10 @@ import calendar
 import hashlib
 import html
 import json
+import random
 import re
 import sys
+import time as time_mod
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
@@ -119,12 +121,22 @@ def _entry_time(entry) -> datetime | None:
 
 def fetch_feed(feed: dict) -> tuple[dict, list[Article], str | None]:
     name = feed["name"]
-    try:
-        parsed = feedparser.parse(feed["url"], agent=USER_AGENT)
-    except Exception as e:  # ネットワーク例外など
-        return feed, [], str(e)
-    if parsed.get("bozo") and not parsed.entries:
-        return feed, [], str(parsed.get("bozo_exception", "parse error"))
+    # Google News は短時間に多く検索すると 503 やエラーページを返すことがあるので、間をあけて再試行する
+    parsed, err = None, None
+    for attempt in range(4):
+        if attempt:
+            time_mod.sleep(3 * attempt + random.random() * 2)
+        try:
+            parsed = feedparser.parse(feed["url"], agent=USER_AGENT)
+        except Exception as e:  # ネットワーク例外など
+            err = str(e)
+            continue
+        if parsed.entries or not parsed.get("bozo"):
+            err = None
+            break
+        err = str(parsed.get("bozo_exception", "parse error"))
+    if err:
+        return feed, [], err
     # feeds.toml の任意設定: require（タイトルが一致必須の正規表現）/ exclude（一致したら除外）
     require = re.compile(feed["require"]) if feed.get("require") else None
     exclude = re.compile(feed["exclude"]) if feed.get("exclude") else None
@@ -150,7 +162,7 @@ def fetch_feed(feed: dict) -> tuple[dict, list[Article], str | None]:
 def collect(feeds: list[dict], start: datetime, end: datetime, verbose=True) -> list[Article]:
     articles: dict[str, Article] = {}
     jobs = [f for feed in feeds for f in expand_feed(feed, start, end)]
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         for feed, items, err in pool.map(fetch_feed, jobs):
             name = feed.get("label", feed["name"])
             if err:
